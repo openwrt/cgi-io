@@ -373,7 +373,7 @@ data_cb(multipart_parser *p, const char *data, size_t len)
 		break;
 
 	case PART_FILEMODE:
-		st.filemode = strtoul(data, NULL, 8);
+		st.filemode = strtoul(data, NULL, 8) & 0777;
 		break;
 
 	case PART_FILEDATA:
