@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ctype.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/sendfile.h>
@@ -60,10 +61,19 @@ const char *parts[] = {
 	"filedata",
 };
 
+enum text {
+	TEXT_HEADER_NAME,
+	TEXT_HEADER_VALUE,
+	TEXT_FORM_FIELD
+};
+
 struct state
 {
 	bool is_content_disposition;
 	enum part parttype;
+	enum text texttype;
+	char text[PATH_MAX];
+	size_t textlen;
 	char *sessionid;
 	char *filename;
 	bool filedata;
@@ -296,10 +306,33 @@ filecopy(void)
 	return 0;
 }
 
+/*
+ * The parser may pass on a header or a form field in several pieces, for
+ * example when it crosses the end of the read buffer. Put them together.
+ */
+static bool
+collect_text(enum text type, const char *data, size_t len)
+{
+	size_t i;
+
+	if (st.texttype != type)
+		st.textlen = 0;
+
+	st.texttype = type;
+
+	for (i = 0; i < len && st.textlen < sizeof(st.text) - 1; i++)
+		st.text[st.textlen++] = data[i];
+
+	st.text[st.textlen] = 0;
+
+	return (i == len);
+}
+
 static int
 header_field(multipart_parser *p, const char *data, size_t len)
 {
-	st.is_content_disposition = !strncasecmp(data, "Content-Disposition", len);
+	collect_text(TEXT_HEADER_NAME, data, len);
+	st.is_content_disposition = !strncasecmp(st.text, "Content-Disposition", st.textlen);
 	return 0;
 }
 
@@ -308,8 +341,14 @@ header_value(multipart_parser *p, const char *data, size_t len)
 {
 	size_t i, j;
 
+	/* The name of the form field comes first, so a cut at the end does no harm */
+	collect_text(TEXT_HEADER_VALUE, data, len);
+
 	if (!st.is_content_disposition)
 		return 0;
+
+	data = st.text;
+	len = st.textlen;
 
 	if (len < 10 || strncasecmp(data, "form-data", 9))
 		return 0;
@@ -365,15 +404,14 @@ data_cb(multipart_parser *p, const char *data, size_t len)
 	switch (st.parttype)
 	{
 	case PART_SESSIONID:
-		st.sessionid = datadup(data, len);
-		break;
-
 	case PART_FILENAME:
-		st.filename = canonicalize_path(data, len);
-		break;
-
 	case PART_FILEMODE:
-		st.filemode = strtoul(data, NULL, 8) & 0777;
+		if (!collect_text(TEXT_FORM_FIELD, data, len))
+		{
+			errno = EINVAL;
+			return response(false, "Form field is too long");
+		}
+
 		break;
 
 	case PART_FILEDATA:
@@ -398,13 +436,36 @@ data_cb(multipart_parser *p, const char *data, size_t len)
 static int
 data_end_cb(multipart_parser *p)
 {
+	unsigned long mode;
+	char *end;
+
 	if (st.parttype == PART_SESSIONID)
 	{
+		free(st.sessionid);
+		st.sessionid = datadup(st.text, st.textlen);
+
 		if (!session_access(st.sessionid, "cgi-io", "upload", "write"))
 		{
 			errno = EPERM;
 			return response(false, "Upload permission denied");
 		}
+	}
+	else if (st.parttype == PART_FILENAME)
+	{
+		free(st.filename);
+		st.filename = canonicalize_path(st.text, st.textlen);
+	}
+	else if (st.parttype == PART_FILEMODE)
+	{
+		mode = strtoul(st.text, &end, 8);
+
+		if (end == st.text || *end || mode > 07777)
+		{
+			errno = EINVAL;
+			return response(false, "Invalid file mode");
+		}
+
+		st.filemode = mode & 0777;
 	}
 	else if (st.parttype == PART_FILEDATA)
 	{
