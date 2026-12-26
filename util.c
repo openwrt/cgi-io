@@ -201,7 +201,7 @@ canonicalize_path(const char *path, size_t len)
 	char *canonpath, *cp;
 	const char *p, *e;
 
-	if (path == NULL || *path == '\0')
+	if (path == NULL || len == 0 || *path == '\0')
 		return NULL;
 
 	canonpath = datadup(path, len);
